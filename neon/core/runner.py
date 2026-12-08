@@ -4,7 +4,7 @@ import winsound
 import pyaudio
 import speech_recognition as sr
 
-from neon.core.ai_brain import ask_ai
+from neon.core.ai_brain import ask_ai_stream
 from neon.core.push_to_talk import (
     PTT_KEY_LABEL,
     is_ptt_pressed,
@@ -14,7 +14,7 @@ from neon.core.push_to_talk import (
 )
 from neon.core.router import execute_command
 from neon.core.stt import preload_whisper, transcribe_audio
-from neon.core.tts import speak, stop_speaking
+from neon.core.tts import speak, speak_stream, stop_speaking
 from neon.core.wake_word import cleanup_wake_word, wait_for_wake_word
 from neon.settings import load_settings, resolve_input_device, resolve_input_mode
 
@@ -32,8 +32,8 @@ STOP_FOLLOW_UP_PHRASES = {
 }
 
 recognizer = sr.Recognizer()
-recognizer.pause_threshold = 1.8
-recognizer.non_speaking_duration = 0.6
+recognizer.pause_threshold = 0.9
+recognizer.non_speaking_duration = 0.4
 recognizer.dynamic_energy_threshold = True
 
 
@@ -218,6 +218,7 @@ def start_neon(stop_event=None, pause_event=None, mode_event=None, on_exit=None,
                     break
 
                 notify("thinking", command)
+                t_cmd = time.perf_counter()
                 response = execute_command(command)
 
                 if response == "exit":
@@ -230,13 +231,18 @@ def start_neon(stop_event=None, pause_event=None, mode_event=None, on_exit=None,
                     return
 
                 if response is None:
-                    response = ask_ai(command)
-
-                completed = speak(
-                    response,
-                    on_start=lambda r=response: notify("speaking", r),
-                    should_interrupt=_make_speech_interrupter(stop_event, pause_event),
-                )
+                    completed, response = speak_stream(
+                        ask_ai_stream(command),
+                        on_start=lambda: notify("speaking", "Speaking..."),
+                        should_interrupt=_make_speech_interrupter(stop_event, pause_event),
+                    )
+                else:
+                    print(f"[Timing] Router: {time.perf_counter() - t_cmd:.2f}s")
+                    completed = speak(
+                        response,
+                        on_start=lambda r=response: notify("speaking", r),
+                        should_interrupt=_make_speech_interrupter(stop_event, pause_event),
+                    )
 
                 if not completed:
                     if ENABLE_PUSH_TO_TALK and is_ptt_pressed():

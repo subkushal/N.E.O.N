@@ -26,7 +26,7 @@ MIC_GAIN = float(_settings.get("ptt_mic_gain", 2.0))
 TARGET_PEAK = 18000         # Auto-boost quiet speech up to ~55% of 16-bit full scale
 MAX_AUTO_GAIN = 4.5         # Cap amplification so room noise isn't over-amplified
 MIN_HOLD_SECONDS = 0.25     # Ignore accidental quick taps
-TAIL_RECORD_SECONDS = 0.45  # Keep recording briefly after key release so final words aren't clipped
+TAIL_RECORD_SECONDS = 0.25  # Keep recording briefly after key release so final words aren't clipped
 MAX_HOLD_SECONDS = 45.0     # Safety cap
 
 _user32 = ctypes.windll.user32

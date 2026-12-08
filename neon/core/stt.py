@@ -1,6 +1,7 @@
 import json
 import os
 import threading
+import time
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
@@ -208,19 +209,25 @@ def _run_whisper(audio_data: sr.AudioData, model_name: str) -> str:
 
 def transcribe_audio(recognizer: sr.Recognizer, audio_data: sr.AudioData, language: str = "en-IN") -> str:
     """Transcribe AudioData using Google STT (en-IN) first or offline Whisper, with fallback."""
+    t0 = time.perf_counter()
     cfg = load_settings()
     engine = str(cfg.get("stt_engine", "google_first")).lower().strip()
     model_name = str(cfg.get("whisper_model", "small")).strip() or "small"
 
     if engine == "google_first":
         try:
-            return _transcribe_with_google(recognizer, audio_data, language)
+            text = _transcribe_with_google(recognizer, audio_data, language)
+            print(f"[Timing] STT (google {language}): {time.perf_counter() - t0:.2f}s")
+            return text
         except sr.UnknownValueError:
             raise
         except Exception as e:
             print(f"NEON: Google STT unavailable ({e}), falling back to offline Whisper.")
             try:
-                return _run_whisper(audio_data, model_name)
+                t_wh = time.perf_counter()
+                text = _run_whisper(audio_data, model_name)
+                print(f"[Timing] STT (whisper fallback {model_name}): {time.perf_counter() - t_wh:.2f}s")
+                return text
             except sr.UnknownValueError:
                 raise
             except Exception as whisper_err:
@@ -228,10 +235,14 @@ def transcribe_audio(recognizer: sr.Recognizer, audio_data: sr.AudioData, langua
 
     if engine in ("whisper", "auto"):
         try:
-            return _run_whisper(audio_data, model_name)
+            text = _run_whisper(audio_data, model_name)
+            print(f"[Timing] STT (whisper {model_name}): {time.perf_counter() - t0:.2f}s")
+            return text
         except sr.UnknownValueError:
             raise
         except Exception as e:
             print(f"NEON: Whisper STT error ({e}), falling back to Google STT.")
 
-    return _transcribe_with_google(recognizer, audio_data, language)
+    text = _transcribe_with_google(recognizer, audio_data, language)
+    print(f"[Timing] STT (google {language}): {time.perf_counter() - t0:.2f}s")
+    return text

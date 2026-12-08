@@ -1,6 +1,7 @@
 import inspect
 import json
 import os
+import time
 
 import requests
 from dotenv import load_dotenv
@@ -50,6 +51,8 @@ MODELS = [
     "gemini-3.6-flash",
     "gemini-3.8-flash",
 ]
+MODEL_COOLDOWN_SECONDS = 300
+_model_cooldowns: dict[str, float] = {}
 
 OLLAMA_URL = "http://localhost:11434"
 PREFERRED_OLLAMA_MODELS = ["qwen2.5:3b", "llama3.2", "llama3.2:3b", "qwen3"]
@@ -440,28 +443,91 @@ def _ask_ollama(prompt: str):
         return None
 
 
-def ask_ai(prompt: str) -> str:
-    """Try Gemini first, then automatically fall back to local Ollama if offline/unavailable."""
+def _extract_chunk_text(chunk) -> str:
+    """Extract spoken text parts from a Gemini stream chunk without touching function-call/thought parts."""
+    candidates = getattr(chunk, "candidates", None) or []
+    if not candidates:
+        return getattr(chunk, "text", "") or ""
+    content = getattr(candidates[0], "content", None)
+    parts = getattr(content, "parts", None) or []
+    texts = []
+    for part in parts:
+        if getattr(part, "thought", False):
+            continue
+        text = getattr(part, "text", None)
+        if text:
+            texts.append(text)
+    return "".join(texts)
+
+
+def _is_model_busy_error(err: Exception) -> bool:
+    """Return True for transient overload/rate-limit errors (503 / 429) worth cooling down."""
+    code = getattr(err, "code", None) or getattr(err, "status_code", None)
+    if code in (429, 503):
+        return True
+    msg = str(err).lower()
+    return any(
+        token in msg
+        for token in ("503", "429", "unavailable", "resource_exhausted", "overloaded", "high demand")
+    )
+
+
+def _get_candidate_models() -> list[str]:
+    """Return models not on cooldown, or the soonest-expiring model if all are cooled down."""
+    now = time.monotonic()
+    ready = [m for m in MODELS if _model_cooldowns.get(m, 0.0) <= now]
+    if ready:
+        return ready
+    return [min(MODELS, key=lambda m: _model_cooldowns.get(m, 0.0))]
+
+
+def ask_ai_stream(prompt: str):
+    """Stream response chunks from Gemini first, falling back to next model or local Ollama if needed."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
 
     if api_key:
         print("NEON: Thinking with Gemini...")
-        for model_id in MODELS:
+        for model_id in _get_candidate_models():
             _turn_results.clear()
+            emitted_any = False
             try:
                 chat = _get_chat(model_id)
-                response = chat.send_message(prompt)
-                text = (response.text or "").strip()
-                return text if text else "Done."
+                for chunk in chat.send_message_stream(prompt):
+                    delta = _extract_chunk_text(chunk)
+                    if delta:
+                        emitted_any = True
+                        yield delta
+                _model_cooldowns.pop(model_id, None)
+                if not emitted_any:
+                    yield " ".join(_turn_results) if _turn_results else "Done."
+                return
             except Exception as e:
+                if emitted_any:
+                    print(f"Stream interrupted on {model_id} ({e}).")
+                    return
                 if _turn_results:
-                    return " ".join(_turn_results)
-                print(f"Model {model_id} busy/unavailable ({e}), trying fallback...")
+                    yield " ".join(_turn_results)
+                    return
+                if _is_model_busy_error(e):
+                    _model_cooldowns[model_id] = time.monotonic() + MODEL_COOLDOWN_SECONDS
+                    print(
+                        f"Model {model_id} busy/unavailable ({e}), cooling down for "
+                        f"{MODEL_COOLDOWN_SECONDS // 60}m and trying fallback..."
+                    )
+                else:
+                    print(f"Model {model_id} unavailable ({e}), trying fallback...")
 
     # Layer 3: Local Ollama fallback
     _turn_results.clear()
     ollama_reply = _ask_ollama(prompt)
     if ollama_reply:
-        return ollama_reply
+        yield ollama_reply
+        return
 
-    return "Sorry, I couldn't reach Gemini or local Ollama right now."
+    yield "Sorry, I couldn't reach Gemini or local Ollama right now."
+
+
+def ask_ai(prompt: str) -> str:
+    """Try Gemini first, then automatically fall back to local Ollama if offline/unavailable."""
+    text = "".join(ask_ai_stream(prompt)).strip()
+    return text if text else "Done."
