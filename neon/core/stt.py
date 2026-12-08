@@ -132,7 +132,7 @@ def _get_whisper_model(model_name: str, force_cpu: bool = False):
 def preload_whisper():
     """Preload the configured Whisper model in the background at startup."""
     cfg = load_settings()
-    engine = str(cfg.get("stt_engine", "whisper")).lower().strip()
+    engine = str(cfg.get("stt_engine", "google_first")).lower().strip()
     if engine == "google":
         return
     model_name = str(cfg.get("whisper_model", "small")).strip() or "small"
@@ -182,21 +182,56 @@ def _transcribe_with_whisper(audio_data: sr.AudioData, model_name: str) -> str:
         raise
 
 
+GOOGLE_STT_TIMEOUT = 6
+
+
+def _transcribe_with_google(recognizer: sr.Recognizer, audio_data: sr.AudioData, language: str) -> str:
+    prev_timeout = getattr(recognizer, "operation_timeout", None)
+    if prev_timeout is None:
+        recognizer.operation_timeout = GOOGLE_STT_TIMEOUT
+    try:
+        text = (recognizer.recognize_google(audio_data, language=language) or "").strip()
+        if not text:
+            raise sr.UnknownValueError()
+        return text
+    finally:
+        if prev_timeout is None:
+            recognizer.operation_timeout = None
+
+
+def _run_whisper(audio_data: sr.AudioData, model_name: str) -> str:
+    text = _transcribe_with_whisper(audio_data, model_name)
+    if not text:
+        raise sr.UnknownValueError()
+    return text
+
+
 def transcribe_audio(recognizer: sr.Recognizer, audio_data: sr.AudioData, language: str = "en-IN") -> str:
-    """Transcribe AudioData using faster-whisper first, with automatic Google STT fallback."""
+    """Transcribe AudioData using Google STT (en-IN) first or offline Whisper, with fallback."""
     cfg = load_settings()
-    engine = str(cfg.get("stt_engine", "whisper")).lower().strip()
+    engine = str(cfg.get("stt_engine", "google_first")).lower().strip()
     model_name = str(cfg.get("whisper_model", "small")).strip() or "small"
+
+    if engine == "google_first":
+        try:
+            return _transcribe_with_google(recognizer, audio_data, language)
+        except sr.UnknownValueError:
+            raise
+        except Exception as e:
+            print(f"NEON: Google STT unavailable ({e}), falling back to offline Whisper.")
+            try:
+                return _run_whisper(audio_data, model_name)
+            except sr.UnknownValueError:
+                raise
+            except Exception as whisper_err:
+                raise sr.RequestError(f"Offline Whisper STT failed: {whisper_err}") from whisper_err
 
     if engine in ("whisper", "auto"):
         try:
-            text = _transcribe_with_whisper(audio_data, model_name)
-            if not text:
-                raise sr.UnknownValueError()
-            return text
+            return _run_whisper(audio_data, model_name)
         except sr.UnknownValueError:
             raise
         except Exception as e:
             print(f"NEON: Whisper STT error ({e}), falling back to Google STT.")
 
-    return recognizer.recognize_google(audio_data, language=language)
+    return _transcribe_with_google(recognizer, audio_data, language)

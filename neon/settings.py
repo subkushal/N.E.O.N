@@ -31,7 +31,7 @@ DEFAULT_SETTINGS = {
     "wake_mic_gain": 2.5,
     "ptt_mic_gain": 2.0,
     "speech_language": "en-IN",
-    "stt_engine": "whisper",
+    "stt_engine": "google_first",
     "whisper_model": "small",
     "mic_device": None,
 }
