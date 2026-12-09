@@ -22,6 +22,7 @@ from neon.tools.system_tools import (
     close_app,
     control_media,
     control_volume,
+    control_window,
     get_battery,
     get_date,
     get_time,
@@ -111,7 +112,8 @@ def _build_system_instruction() -> str:
         "or websites, search YouTube or Google, control Chrome, or use WhatsApp "
         "(open a chat, send a message, read latest messages, or start a voice/video call), "
         "control volume, brightness, or media, check time/date/battery, set timers or reminders, "
-        "take screenshots, or lock the PC—you can call multiple tools in one turn if asked. "
+        "take screenshots, control windows (maximize, minimize, restore, snap, or F11 full screen), "
+        "or lock the PC—you can call multiple tools in one turn if asked. "
         "Only use tool_search_google or tool_search_youtube when the user explicitly asks to "
         "search Google or YouTube (for general questions, stories, jokes, or explanations, "
         "answer directly in words without opening Chrome). "
@@ -156,6 +158,9 @@ _TOOL_KEYWORDS = {
     "time", "date", "today", "battery", "charge", "charging", "screenshot",
     "screen", "capture", "lock", "sleep", "shutdown", "restart", "timer",
     "remind", "reminder", "reminders", "alarm",
+    # Window controls
+    "maximize", "maximise", "minimize", "minimise", "unmaximize", "unmaximise",
+    "fullscreen", "borderless", "restore", "snap", "window", "windows", "taskbar", "f11",
 }
 
 _DIRECT_PREFIX_RE = re.compile(
@@ -233,6 +238,8 @@ def _should_use_tools(prompt: str) -> bool:
         return True
 
     norm_prompt = " ".join(norm_words)
+    if "full screen" in norm_prompt:
+        return True
     if any(re.search(rf"\b{re.escape(name)}\b", norm_prompt) for name in full_names):
         return True
 
@@ -378,6 +385,14 @@ def tool_lock_pc() -> str:
     return _record(lock_pc())
 
 
+def tool_control_window(action: str, app_name: str = "") -> str:
+    """Control an app or active window on Windows. action must be one of:
+    'maximize' (fills screen keeping taskbar), 'minimize' (to taskbar),
+    'restore' (normal size), 'snap_left', 'snap_right', 'snap_layout' (Win+Z slots),
+    or 'f11' (borderless F11 full screen). app_name is optional (empty = active window)."""
+    return _record(control_window(action, app_name))
+
+
 TOOLS = [
     tool_open_app,
     tool_close_app,
@@ -400,6 +415,7 @@ TOOLS = [
     tool_get_system_info,
     tool_take_screenshot,
     tool_lock_pc,
+    tool_control_window,
 ]
 
 if chrome_action is not None:

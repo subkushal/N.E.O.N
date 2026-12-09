@@ -14,6 +14,7 @@ from neon.tools.system_tools import (
     close_app,
     control_media,
     control_volume,
+    control_window,
     get_battery,
     get_date,
     get_time,
@@ -164,6 +165,131 @@ def match_whatsapp_send(text):
             message = match.group(2).strip()
             if contact and message:
                 return contact, message
+    return None
+
+
+def match_window_command(text):
+    """Match window minimize, maximize/fullscreen, F11, restore, and Windows snap commands."""
+    clean = text.strip()
+    lower = clean.lower()
+
+    # 1. Borderless F11 full screen / exit full screen
+    m = re.match(
+        r"^(?:toggle|exit|leave|enter|press|do)?\s*(?:f11(?:\s+full\s*screen)?|borderless(?:\s+full\s*screen)?)(?:\s+(?:on|in|for)\s+(.+))?$",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        return "f11", (m.group(1) or "").strip()
+
+    m = re.match(
+        r"^(?:exit|leave|toggle)\s+full\s*screen(?:\s+(?:on|in|for)\s+(.+))?$",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        return "f11", (m.group(1) or "").strip()
+
+    m = re.match(
+        r"^(?:make|put)\s+(.+?)\s+(?:in\s+|into\s+)?(?:f11(?:\s+full\s*screen)?|borderless(?:\s+full\s*screen)?)$",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        return "f11", m.group(1).strip()
+
+    # 2. Windows Snap split-screen & Snap Layouts (Win+Left / Win+Right / Win+Z)
+    for direction in ("left", "right"):
+        m = re.match(
+            rf"^(?:snap|move|put)\s+(?:the\s+|this\s+)?(?:window\s+|it\s+)?(?:to\s+(?:the\s+)?)?{direction}(?:\s+half|\s+side|\s+slot)?$",
+            lower,
+        )
+        if m:
+            return f"snap_{direction}", ""
+
+        m = re.match(
+            rf"^(?:snap|move|put)\s+(.+?)\s+(?:to\s+(?:the\s+)?)?{direction}(?:\s+half|\s+side|\s+slot)?$",
+            clean,
+            re.IGNORECASE,
+        )
+        if m:
+            return f"snap_{direction}", m.group(1).strip()
+
+        if lower in (f"split screen {direction}", f"{direction} half"):
+            return f"snap_{direction}", ""
+
+    m = re.match(
+        r"^(?:(?:open|show)\s+)?(?:windows\s+)?snap\s*(?:layout|layouts|slot|slots)(?:\s+(?:for|on)\s+(.+))?$",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        return "snap_layout", (m.group(1) or "").strip()
+
+    m = re.match(r"^snap\s+(?:this\s+|the\s+)?window$", lower)
+    if m:
+        return "snap_layout", ""
+
+    m = re.match(r"^snap\s+(.+)$", clean, re.IGNORECASE)
+    if m:
+        return "snap_layout", m.group(1).strip()
+
+    # 3. Maximize / Full Screen (SW_MAXIMIZE)
+    if re.match(
+        r"^(?:(?:make\s+(?:it|this(?:\s+window)?)|do|go|enter|set)\s+)?(?:maximi[sz]e|full\s*screen)(?:\s+(?:this|the)?\s*window|\s+it)?$",
+        lower,
+    ):
+        return "maximize", ""
+
+    m = re.match(
+        r"^(?:make|put|do)\s+(.+?)\s+(?:in\s+|into\s+|as\s+|to\s+)?(?:maximi[sz]ed|full\s*screen)$",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        return "maximize", m.group(1).strip()
+
+    m = re.match(r"^(?:maximi[sz]e|full\s*screen)\s+(.+)$", clean, re.IGNORECASE)
+    if m:
+        return "maximize", m.group(1).strip()
+
+    # 4. Minimize to Windows Taskbar (SW_MINIMIZE)
+    if re.match(
+        r"^(?:minimi[sz]e)(?:\s+(?:this|the)?\s*window|\s+it)?(?:\s+(?:to|into|in)\s+(?:the\s+)?(?:windows\s+)?(?:taskbar|slot))?$",
+        lower,
+    ):
+        return "minimize", ""
+
+    if re.match(
+        r"^(?:put|send)\s+(?:this(?:\s+window)?|it)\s+(?:in|into|to)\s+(?:the\s+)?(?:windows\s+)?(?:taskbar|slot)$",
+        lower,
+    ):
+        return "minimize", ""
+
+    m = re.match(
+        r"^(?:minimi[sz]e)\s+(.+?)(?:\s+(?:to|into|in)\s+(?:the\s+)?(?:windows\s+)?(?:taskbar|slot))?$",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        return "minimize", m.group(1).strip()
+
+    m = re.match(
+        r"^(?:put|send)\s+(.+?)\s+(?:in|into|to)\s+(?:the\s+)?(?:windows\s+)?(?:taskbar|slot)$",
+        clean,
+        re.IGNORECASE,
+    )
+    if m:
+        return "minimize", m.group(1).strip()
+
+    # 5. Restore / Unmaximize
+    if re.match(r"^(?:restore|unmaximi[sz]e)(?:\s+(?:this|the)?\s*window|\s+it)?$", lower):
+        return "restore", ""
+
+    m = re.match(r"^(?:restore|unmaximi[sz]e)\s+(.+)$", clean, re.IGNORECASE)
+    if m:
+        return "restore", m.group(1).strip()
+
     return None
 
 
@@ -392,6 +518,11 @@ def execute_command(command):
 
         if re.match(r"^(?:refresh|reload)(?:\s+(?:the|my|this))?(?:\s+(?:screen|desktop|page|window|browser))?$", lower):
             return refresh_screen()
+
+        win_cmd = match_window_command(cleaned)
+        if win_cmd is not None:
+            action, app_name = win_cmd
+            return control_window(action, app_name)
 
         if re.match(r"^lock(?:\s+(?:the|my))?(?:\s+(?:pc|laptop|computer|screen))?$", lower):
             return lock_pc()

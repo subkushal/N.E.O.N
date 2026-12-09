@@ -6,7 +6,14 @@ import winsound
 from datetime import datetime
 from pathlib import Path
 
-# Windows virtual key codes for volume & media
+# Windows virtual key codes for volume, media & window controls
+VK_LWIN = 0x5B
+VK_LEFT = 0x25
+VK_UP = 0x26
+VK_RIGHT = 0x27
+VK_DOWN = 0x28
+VK_Z = 0x5A
+VK_F11 = 0x7A
 VK_VOLUME_MUTE = 0xAD
 VK_VOLUME_DOWN = 0xAE
 VK_VOLUME_UP = 0xAF
@@ -14,9 +21,16 @@ VK_MEDIA_NEXT_TRACK = 0xB0
 VK_MEDIA_PREV_TRACK = 0xB1
 VK_MEDIA_PLAY_PAUSE = 0xB3
 
+SW_MAXIMIZE = 3
+SW_MINIMIZE = 6
+SW_RESTORE = 9
+
 PROCESS_MAP = {
     "chrome": "chrome.exe",
     "google chrome": "chrome.exe",
+    "brave": "brave.exe",
+    "brave browser": "brave.exe",
+    "firefox": "firefox.exe",
     "vs code": "Code.exe",
     "visual studio code": "Code.exe",
     "code": "Code.exe",
@@ -69,6 +83,191 @@ def _press_key(vk_code: int, times: int = 1):
     for _ in range(times):
         ctypes.windll.user32.keybd_event(vk_code, 0, 0, 0)
         ctypes.windll.user32.keybd_event(vk_code, 0, 2, 0)
+
+
+def _send_key_combo(*vk_codes: int):
+    for vk in vk_codes:
+        ctypes.windll.user32.keybd_event(vk, 0, 0, 0)
+    for vk in reversed(vk_codes):
+        ctypes.windll.user32.keybd_event(vk, 0, 2, 0)
+
+
+_IGNORED_WINDOW_TITLES = {
+    "neon",
+    "tk",
+    "program manager",
+    "start",
+    "search",
+    "windows input experience",
+    "microsoft text input application",
+}
+
+
+def _get_window_title(hwnd: int) -> str:
+    user32 = ctypes.windll.user32
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value.strip()
+
+
+def _get_window_pid(hwnd: int) -> int:
+    pid = ctypes.c_ulong(0)
+    ctypes.windll.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    return int(pid.value)
+
+
+def _get_window_process_name(hwnd: int) -> str:
+    kernel32 = ctypes.windll.kernel32
+    pid_val = _get_window_pid(hwnd)
+    if not pid_val:
+        return ""
+    handle = kernel32.OpenProcess(0x1000, False, pid_val)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ""
+    try:
+        buf_len = ctypes.c_ulong(512)
+        buf = ctypes.create_unicode_buffer(buf_len.value)
+        if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_len)):
+            return os.path.basename(buf.value)
+    finally:
+        kernel32.CloseHandle(handle)
+    return ""
+
+
+def _is_usable_window(hwnd: int) -> tuple[bool, str]:
+    user32 = ctypes.windll.user32
+    if not hwnd or not user32.IsWindowVisible(hwnd):
+        return False, ""
+    if _get_window_pid(hwnd) == os.getpid():
+        return False, ""
+    title = _get_window_title(hwnd)
+    if not title or title.lower() in _IGNORED_WINDOW_TITLES:
+        return False, ""
+    return True, title
+
+
+def _enum_visible_windows() -> list[tuple[int, str]]:
+    user32 = ctypes.windll.user32
+    windows = []
+    enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def _cb(hwnd, _lparam):
+        ok, title = _is_usable_window(hwnd)
+        if ok:
+            windows.append((hwnd, title))
+        return True
+
+    user32.EnumWindows(enum_proc(_cb), 0)
+    return windows
+
+
+def _find_target_window(app_name: str = "") -> tuple[int | None, str]:
+    user32 = ctypes.windll.user32
+    query = (app_name or "").lower().strip()
+    for prefix in ("the ", "my ", "app ", "window "):
+        if query.startswith(prefix):
+            query = query[len(prefix):].strip()
+
+    if not query or query in ("this", "current", "it", "window", "active"):
+        fg = user32.GetForegroundWindow()
+        ok, title = _is_usable_window(fg)
+        if ok:
+            return fg, title
+        for hwnd, win_title in _enum_visible_windows():
+            return hwnd, win_title
+        return None, ""
+
+    target_exe = PROCESS_MAP.get(query, "").lower()
+    compact_query = query.replace(" ", "")
+
+    for hwnd, win_title in _enum_visible_windows():
+        proc = _get_window_process_name(hwnd).lower()
+        if target_exe and proc == target_exe:
+            return hwnd, win_title
+        if query in win_title.lower():
+            return hwnd, win_title
+        if proc and compact_query in proc.replace(" ", ""):
+            return hwnd, win_title
+
+    return None, ""
+
+
+def _focus_window(hwnd: int):
+    user32 = ctypes.windll.user32
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    # Brief Alt press lets Windows allow SetForegroundWindow reliably across threads
+    if user32.GetForegroundWindow() != hwnd:
+        user32.keybd_event(0x12, 0, 0, 0)
+        user32.keybd_event(0x12, 0, 2, 0)
+        user32.SetForegroundWindow(hwnd)
+
+
+def control_window(action: str, app_name: str = "") -> str:
+    """Maximize, minimize, restore, snap, or toggle F11 fullscreen on a Windows window."""
+    act = (action or "").lower().strip().replace("-", "_").replace(" ", "_")
+    aliases = {
+        "maximise": "maximize",
+        "full_screen": "maximize",
+        "fullscreen": "maximize",
+        "minimise": "minimize",
+        "unmaximize": "restore",
+        "unmaximise": "restore",
+        "normal": "restore",
+        "left": "snap_left",
+        "right": "snap_right",
+        "snap": "snap_layout",
+        "snap_layouts": "snap_layout",
+        "snap_slots": "snap_layout",
+        "snap_slot": "snap_layout",
+        "borderless": "f11",
+        "toggle_fullscreen": "f11",
+        "toggle_full_screen": "f11",
+        "exit_fullscreen": "f11",
+        "exit_full_screen": "f11",
+    }
+    act = aliases.get(act, act)
+
+    hwnd, title = _find_target_window(app_name)
+    if not hwnd:
+        target_label = app_name.strip() or "an active window"
+        return f"I couldn't find an open window for {target_label}."
+
+    label = app_name.strip() if app_name.strip() else title
+    user32 = ctypes.windll.user32
+
+    if act == "maximize":
+        _focus_window(hwnd)
+        user32.ShowWindow(hwnd, SW_MAXIMIZE)
+        return f"Maximized {label}."
+    if act == "minimize":
+        user32.ShowWindow(hwnd, SW_MINIMIZE)
+        return f"Minimized {label} to the taskbar."
+    if act == "restore":
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        _focus_window(hwnd)
+        return f"Restored {label}."
+    if act == "snap_left":
+        _focus_window(hwnd)
+        _send_key_combo(VK_LWIN, VK_LEFT)
+        return f"Snapped {label} to the left."
+    if act == "snap_right":
+        _focus_window(hwnd)
+        _send_key_combo(VK_LWIN, VK_RIGHT)
+        return f"Snapped {label} to the right."
+    if act == "snap_layout":
+        _focus_window(hwnd)
+        _send_key_combo(VK_LWIN, VK_Z)
+        return f"Opened Windows Snap layouts for {label}."
+    if act == "f11":
+        _focus_window(hwnd)
+        _press_key(VK_F11, times=1)
+        return f"Toggled F11 full screen for {label}."
+
+    return "Please specify maximize, minimize, restore, snap left, snap right, snap layout, or f11."
 
 
 def get_time() -> str:
