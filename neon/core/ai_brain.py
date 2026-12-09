@@ -13,7 +13,7 @@ from neon.tools.app_launcher import open_app
 from neon.tools.browser_tools import (
     open_chrome,
     open_website,
-    search_google,
+    search_google,  
     search_youtube,
 )
 from neon.tools.system_tools import (
