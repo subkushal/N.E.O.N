@@ -25,6 +25,8 @@ SPEED = float(_initial_settings.get("speech_speed", 1.05))
 
 VK_ESCAPE = 0x1B
 PLAYBACK_FRAMES = 1024  # ~42ms per chunk at 24kHz for snappy speech interruption
+ENABLE_FIRST_CLAUSE_SPLIT = True
+FIRST_CLAUSE_MIN_WORDS = 8
 
 _user32 = ctypes.windll.user32
 _speak_lock = threading.Lock()
@@ -68,6 +70,7 @@ def _load_kokoro():
 SENTENCE_SPLIT_RE = re.compile(
     r"(?<=[!?])\s+|(?<!\d\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<=[.])\s+|\n+"
 )
+CLAUSE_SPLIT_RE = re.compile(r"[,;:]\s+|—\s*")
 
 
 def _split_sentences(text: str) -> list[str]:
@@ -89,8 +92,9 @@ def _split_sentences(text: str) -> list[str]:
 
 
 def iter_streaming_sentences(text_stream, on_chunk=None):
-    """Yield complete sentences from a live text stream as soon as each finishes."""
+    """Yield complete sentences (and optional first long clause) from a live text stream."""
     buf = ""
+    is_first_chunk = True
     try:
         for delta in text_stream:
             if not delta:
@@ -101,12 +105,29 @@ def iter_streaming_sentences(text_stream, on_chunk=None):
 
             while True:
                 match = SENTENCE_SPLIT_RE.search(buf)
-                if not match:
-                    break
-                sentence = buf[:match.start()].strip()
-                buf = buf[match.end():]
-                if sentence:
-                    yield sentence
+                if match:
+                    sentence = buf[:match.start()].strip()
+                    buf = buf[match.end():]
+                    if sentence:
+                        is_first_chunk = False
+                        yield sentence
+                    continue
+
+                if ENABLE_FIRST_CLAUSE_SPLIT and is_first_chunk:
+                    clause_sent = None
+                    for c_match in CLAUSE_SPLIT_RE.finditer(buf):
+                        candidate = buf[:c_match.end()].strip()
+                        if len(candidate.split()) >= FIRST_CLAUSE_MIN_WORDS:
+                            clause_sent = (candidate, c_match.end())
+                            break
+                    if clause_sent:
+                        text_out, cut_idx = clause_sent
+                        buf = buf[cut_idx:]
+                        is_first_chunk = False
+                        yield text_out
+                        continue
+
+                break
 
         tail = buf.strip()
         if tail:
@@ -248,11 +269,13 @@ def _speak_kokoro_pipelined(
     on_start=None,
     should_interrupt=None,
     print_timing: bool = True,
-) -> tuple[bool, int, float]:
+) -> tuple[bool, int, float, float, float]:
     """Synthesize sentence N+1 in parallel while sentence N plays over a single PyAudio stream."""
     audio_q = queue.Queue(maxsize=2)
     abort_synth = threading.Event()
     chunk_count = 0
+    first_sentence_sec = 0.0
+    first_kokoro_sec = 0.0
 
     def _put_item(item):
         while not (abort_synth.is_set() or _stop_event.is_set()):
@@ -264,7 +287,7 @@ def _speak_kokoro_pipelined(
         return False
 
     def _producer():
-        nonlocal chunk_count
+        nonlocal chunk_count, first_sentence_sec, first_kokoro_sec
         try:
             for chunk in chunks:
                 if abort_synth.is_set() or _stop_event.is_set():
@@ -273,7 +296,12 @@ def _speak_kokoro_pipelined(
                 if not piece:
                     continue
                 chunk_count += 1
+                if chunk_count == 1:
+                    first_sentence_sec = time.perf_counter() - t0
+                t_synth = time.perf_counter()
                 samples, sample_rate = kokoro.create(piece, voice=voice, speed=speed, lang=lang)
+                if chunk_count == 1:
+                    first_kokoro_sec = time.perf_counter() - t_synth
                 if not _put_item(("audio", samples, sample_rate)):
                     break
             _put_item(("done", None, None))
@@ -301,12 +329,12 @@ def _speak_kokoro_pipelined(
         while True:
             kind, payload, sample_rate = audio_q.get()
             if kind == "done":
-                return True, chunk_count, first_audio_elapsed
+                return True, chunk_count, first_audio_elapsed, first_sentence_sec, first_kokoro_sec
             if kind == "error":
                 if not played_any:
                     raise payload
                 print(f"\nKokoro chunk error: {payload}")
-                return True, chunk_count, first_audio_elapsed
+                return True, chunk_count, first_audio_elapsed, first_sentence_sec, first_kokoro_sec
 
             if not played_any:
                 played_any = True
@@ -334,7 +362,7 @@ def _speak_kokoro_pipelined(
             if use_winsound_fallback:
                 if _stop_event.is_set() or (should_interrupt and should_interrupt()):
                     print("\nNEON: (Speech interrupted)")
-                    return False, chunk_count, first_audio_elapsed
+                    return False, chunk_count, first_audio_elapsed, first_sentence_sec, first_kokoro_sec
                 buf = io.BytesIO()
                 sf.write(buf, payload, sample_rate, format="WAV", subtype="PCM_16")
                 winsound.PlaySound(buf.getvalue(), winsound.SND_MEMORY)
@@ -346,7 +374,7 @@ def _speak_kokoro_pipelined(
                     esc_held_at_start=esc_held_at_start,
                 )
                 if not ok:
-                    return False, chunk_count, first_audio_elapsed
+                    return False, chunk_count, first_audio_elapsed, first_sentence_sec, first_kokoro_sec
     finally:
         abort_synth.set()
         if stream is not None:
@@ -396,7 +424,7 @@ def speak(message: str, on_start=None, should_interrupt=None) -> bool:
                     should_interrupt=should_interrupt,
                 )
 
-            ok, _, _ = _speak_kokoro_pipelined(
+            ok, _, _, _, _ = _speak_kokoro_pipelined(
                 kokoro,
                 chunks,
                 voice,
@@ -445,7 +473,7 @@ def speak_stream(text_stream, on_start=None, should_interrupt=None) -> tuple[boo
             lang = "en-gb" if voice.startswith(("bm_", "bf_")) else "en-us"
 
             sentence_iter = iter_streaming_sentences(text_stream, on_chunk=_on_chunk)
-            ok, chunk_count, first_audio_elapsed = _speak_kokoro_pipelined(
+            ok, chunk_count, first_audio_elapsed, first_sentence_sec, first_kokoro_sec = _speak_kokoro_pipelined(
                 kokoro,
                 sentence_iter,
                 voice,
@@ -460,7 +488,9 @@ def speak_stream(text_stream, on_start=None, should_interrupt=None) -> tuple[boo
                 print()
             if chunk_count > 0:
                 print(
-                    f"[Timing] AI+TTS first audio: {first_audio_elapsed:.2f}s "
+                    f"[Timing] Sentence 1 ready: {first_sentence_sec:.2f}s | "
+                    f"Kokoro synth: {first_kokoro_sec:.2f}s | "
+                    f"First audio: {first_audio_elapsed:.2f}s "
                     f"({chunk_count} chunk{'s' if chunk_count != 1 else ''}, total {time.perf_counter() - t0:.2f}s)"
                 )
             return ok, "".join(collected).strip()

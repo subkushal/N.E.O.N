@@ -1,6 +1,8 @@
 import inspect
 import json
 import os
+import re
+import threading
 import time
 
 import requests
@@ -125,6 +127,131 @@ def _build_system_instruction() -> str:
         "(1 to 2 sentences) and use plain text only with no markdown, bullet points, or asterisks."
     )
 
+
+_STOP_CONTACT_TOKENS = {
+    "the", "and", "for", "with", "all", "new", "old", "group", "chat",
+    "batch", "uno", "club", "year", "first", "second", "class", "india",
+    "amazon", "pizza", "dominos", "electrical", "chemical", "coding",
+    "placement", "launchpad", "jammu", "iit", "official", "news", "store",
+    "bank", "care", "help", "support", "assist", "prime", "campus", "hostel",
+}
+
+_TOOL_KEYWORDS = {
+    # App / window / browser controls
+    "open", "launch", "start", "close", "quit", "exit", "kill", "minimize",
+    "maximize", "switch", "tab", "tabs", "refresh", "reload", "scroll",
+    "back", "forward", "incognito", "bookmark", "bookmarks", "history",
+    "download", "downloads", "setting", "settings", "app", "apps", "program",
+    "folder", "folders", "documents", "desktop", "pictures", "explorer",
+    # Search / web / media
+    "search", "google", "youtube", "chrome", "brave", "edge", "firefox",
+    "website", "browser", "url", "http", "https", "play", "pause", "resume",
+    "mute", "unmute", "volume", "brightness", "dim", "bright", "louder",
+    "quieter", "music", "song", "songs", "video", "videos",
+    # WhatsApp / messaging / calls
+    "whatsapp", "message", "messages", "msg", "text", "send", "reply",
+    "read", "chat", "chats", "call", "calling", "ring", "dial", "hang",
+    "cut", "end", "disconnect", "sync", "contact", "contacts",
+    # System / utility tools
+    "time", "date", "today", "battery", "charge", "charging", "screenshot",
+    "screen", "capture", "lock", "sleep", "shutdown", "restart", "timer",
+    "remind", "reminder", "reminders", "alarm",
+}
+
+_DIRECT_PREFIX_RE = re.compile(
+    r"^(?:"
+    r"what(?:'s|s|\s+is|\s+are|\s+was|\s+were|\s+does|\s+do|\s+did)?|"
+    r"who(?:'s|s|\s+is|\s+are|\s+was|\s+were)?|"
+    r"where(?:'s|s|\s+is|\s+are|\s+was|\s+were)?|"
+    r"when(?:'s|s|\s+is|\s+are|\s+was|\s+were|\s+did)?|"
+    r"why(?:\s+is|\s+are|\s+do|\s+does|\s+did|\s+would|\s+not)?|"
+    r"how(?:\s+is|\s+are|\s+do|\s+does|\s+did|\s+can|\s+could|\s+to|\s+many|\s+much|\s+long|\s+far|\s+old)?|"
+    r"which|explain|define|describe|summarize|compare|difference\s+between|"
+    r"meaning\s+of|tell\s+me|teach\s+me|give\s+me\s+a\s+joke|tell\s+a\s+joke|"
+    r"say\s+a\s+joke|can\s+you\s+explain|could\s+you\s+explain|can\s+you\s+tell|"
+    r"could\s+you\s+tell|translate|spell|calculate|convert|write\s+a|draft\s+a|"
+    r"is\s|are\s|was\s|were\s|do\s|does\s|did\s"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_SMALLTALK_RE = re.compile(
+    r"^(?:hi|hello|hey|hey\s+neon|neon|good\s+(?:morning|afternoon|evening|night)|"
+    r"how\s+are\s+you|thanks|thank\s+you|okay|ok|cool|nice|great)\b",
+    re.IGNORECASE,
+)
+
+
+def _load_contact_keywords() -> tuple[set[str], list[str]]:
+    """Return distinctive single-word tokens and full contact names so contact queries keep tools."""
+    tokens = set()
+    full_names = []
+    raw_names = [n.strip() for n in _load_known_contacts(max_names=120).split(",") if n.strip()]
+
+    config_path = CONFIG_DIR / "contacts.json"
+    if config_path.is_file():
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                raw_names.extend(str(k).strip() for k in data.keys())
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    for name in raw_names:
+        norm_name = " ".join(re.findall(r"[a-z0-9]+", name.lower()))
+        if len(norm_name) >= 3:
+            full_names.append(norm_name)
+        for word in norm_name.split():
+            if (
+                len(word) >= 3
+                and not word.isdigit()
+                and not re.match(r"^\d+(?:st|nd|rd|th)$", word)
+                and word not in _STOP_CONTACT_TOKENS
+            ):
+                tokens.add(word)
+    return tokens, full_names
+
+
+def _should_use_tools(prompt: str) -> bool:
+    """HeuristicRouter: default to True (tools) unless unmistakably pure chat/Q&A."""
+    clean = (prompt or "").strip()
+    if len(clean) < 2:
+        return True
+
+    lower = clean.lower()
+    if " then " in lower:
+        return True
+
+    norm_words = re.findall(r"[a-z0-9]+", lower)
+    words = set(norm_words)
+    if words & _TOOL_KEYWORDS:
+        return True
+
+    contact_tokens, full_names = _load_contact_keywords()
+    if words & contact_tokens:
+        return True
+
+    norm_prompt = " ".join(norm_words)
+    if any(re.search(rf"\b{re.escape(name)}\b", norm_prompt) for name in full_names):
+        return True
+
+    if clean.endswith("?") or _DIRECT_PREFIX_RE.match(clean) or _SMALLTALK_RE.match(clean):
+        return False
+
+    return True
+
+
+def classify_route(prompt: str) -> str:
+    """Return 'tools' or 'direct' using conservative heuristic routing."""
+    return "tools" if _should_use_tools(prompt) else "direct"
+
+
+DIRECT_SYSTEM_INSTRUCTION = (
+    "You are Neon, a helpful, concise personal voice assistant. "
+    "Answer directly in 1 to 2 clear sentences using plain text only "
+    "(no markdown, bullet points, or asterisks) because replies are spoken aloud."
+)
 
 SYSTEM_INSTRUCTION = _build_system_instruction()
 
@@ -317,16 +444,18 @@ def _build_ollama_tools():
 
 _OLLAMA_TOOLS = _build_ollama_tools()
 _ollama_history = [{"role": "system", "content": SYSTEM_INSTRUCTION}]
+_gemini_history: list[types.Content] = []
 
 _client = None
-_chats = {}
-MAX_OLLAMA_HISTORY = 24
+_client_lock = threading.Lock()
+MAX_HISTORY = 24
+MAX_OLLAMA_HISTORY = MAX_HISTORY
 
 
 def reset_conversation() -> str:
     """Clear Gemini and Ollama chat history to start a fresh topic."""
     global _ollama_history
-    _chats.clear()
+    _gemini_history.clear()
     system_prompt = _build_system_instruction()
     _ollama_history = [{"role": "system", "content": system_prompt}]
     return "Started a new conversation."
@@ -337,25 +466,66 @@ def _trim_ollama_history():
         _ollama_history[:] = [_ollama_history[0]] + _ollama_history[-MAX_OLLAMA_HISTORY:]
 
 
-def _get_chat(model_id: str):
+def _record_gemini_turn(prompt: str, reply: str):
+    """Append a user/model text turn to shared Gemini history and trim to MAX_HISTORY."""
+    clean_prompt = (prompt or "").strip()
+    clean_reply = (reply or "").strip()
+    if not (clean_prompt and clean_reply):
+        return
+    _gemini_history.append(types.Content(role="user", parts=[types.Part.from_text(text=clean_prompt)]))
+    _gemini_history.append(types.Content(role="model", parts=[types.Part.from_text(text=clean_reply)]))
+    if len(_gemini_history) > MAX_HISTORY:
+        _gemini_history[:] = _gemini_history[-MAX_HISTORY:]
+
+
+def _record_shared_turn(prompt: str, reply: str):
+    """Keep Gemini and Ollama histories synced across models, fallbacks, and routing paths."""
+    _record_gemini_turn(prompt, reply)
+    clean_prompt = (prompt or "").strip()
+    clean_reply = (reply or "").strip()
+    if clean_prompt and clean_reply:
+        _ollama_history.append({"role": "user", "content": clean_prompt})
+        _ollama_history.append({"role": "assistant", "content": clean_reply})
+        _trim_ollama_history()
+
+
+def _get_client():
     global _client
-    if model_id in _chats:
-        return _chats[model_id]
+    with _client_lock:
+        if _client is None:
+            api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+            if not api_key:
+                return None
+            _client = genai.Client(api_key=api_key)
+        return _client
 
-    if _client is None:
-        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
-        if not api_key:
-            return None
-        _client = genai.Client(api_key=api_key)
 
-    _chats[model_id] = _client.chats.create(
-        model=model_id,
-        config=types.GenerateContentConfig(
+def preload_ai():
+    """Initialize Gemini client in the background at startup to avoid first-turn cold setup."""
+    try:
+        _get_client()
+    except Exception:
+        pass
+
+
+def _get_chat(model_id: str, use_tools: bool = True):
+    client = _get_client()
+    if client is None:
+        return None
+    if use_tools:
+        config = types.GenerateContentConfig(
             system_instruction=_build_system_instruction(),
             tools=TOOLS,
-        ),
+        )
+    else:
+        config = types.GenerateContentConfig(
+            system_instruction=DIRECT_SYSTEM_INSTRUCTION,
+        )
+    return client.chats.create(
+        model=model_id,
+        history=list(_gemini_history),
+        config=config,
     )
-    return _chats[model_id]
 
 
 def _pick_ollama_model():
@@ -382,8 +552,8 @@ def _pick_ollama_model():
         return None
 
 
-def _ask_ollama(prompt: str):
-    """Fallback to local Ollama with tool calling."""
+def _ask_ollama(prompt: str, use_tools: bool = True):
+    """Fallback to local Ollama (lightweight direct chat or full tool calling)."""
     model = _pick_ollama_model()
     if not model:
         return None
@@ -393,13 +563,23 @@ def _ask_ollama(prompt: str):
     _trim_ollama_history()
 
     try:
-        payload = {
-            "model": model,
-            "messages": _ollama_history,
-            "tools": _OLLAMA_TOOLS,
-            "keep_alive": "15m",
-            "stream": False,
-        }
+        if use_tools:
+            messages = _ollama_history
+            payload = {
+                "model": model,
+                "messages": messages,
+                "tools": _OLLAMA_TOOLS,
+                "keep_alive": "15m",
+                "stream": False,
+            }
+        else:
+            messages = [{"role": "system", "content": DIRECT_SYSTEM_INSTRUCTION}] + _ollama_history[1:]
+            payload = {
+                "model": model,
+                "messages": messages,
+                "keep_alive": "15m",
+                "stream": False,
+            }
         resp = requests.post(f"{OLLAMA_URL}/api/chat", json=payload, timeout=90)
 
         if resp.status_code == 400:
@@ -433,10 +613,14 @@ def _ask_ollama(prompt: str):
             final_msg = final_resp.json().get("message", {})
             _ollama_history.append(final_msg)
             text = (final_msg.get("content") or "").strip()
-            return text if text else " ".join(_turn_results) or "Done."
+            reply = text if text else " ".join(_turn_results) or "Done."
+            _record_gemini_turn(prompt, reply)
+            return reply
 
         text = (message.get("content") or "").strip()
-        return text if text else "Done."
+        reply = text if text else "Done."
+        _record_gemini_turn(prompt, reply)
+        return reply
 
     except Exception as e:
         print(f"Ollama error: {e}")
@@ -484,29 +668,53 @@ def _get_candidate_models() -> list[str]:
 def ask_ai_stream(prompt: str):
     """Stream response chunks from Gemini first, falling back to next model or local Ollama if needed."""
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    use_tools = _should_use_tools(prompt)
+    print(f"[AI Route] {'tools' if use_tools else 'direct (no tools)'}")
 
     if api_key:
         print("NEON: Thinking with Gemini...")
         for model_id in _get_candidate_models():
             _turn_results.clear()
             emitted_any = False
+            reply_parts = []
+            should_record = False
             try:
-                chat = _get_chat(model_id)
+                t_req = time.perf_counter()
+                chat = _get_chat(model_id) if use_tools else _get_chat(model_id, use_tools=False)
                 for chunk in chat.send_message_stream(prompt):
                     delta = _extract_chunk_text(chunk)
                     if delta:
+                        if not emitted_any:
+                            print(
+                                f"[Timing] Gemini first token ({model_id}): "
+                                f"{time.perf_counter() - t_req:.2f}s"
+                            )
                         emitted_any = True
+                        reply_parts.append(delta)
                         yield delta
                 _model_cooldowns.pop(model_id, None)
                 if not emitted_any:
-                    yield " ".join(_turn_results) if _turn_results else "Done."
+                    fallback_text = " ".join(_turn_results) if _turn_results else "Done."
+                    reply_parts.append(fallback_text)
+                    should_record = True
+                    yield fallback_text
+                else:
+                    should_record = True
                 return
+            except GeneratorExit:
+                if reply_parts:
+                    should_record = True
+                raise
             except Exception as e:
                 if emitted_any:
                     print(f"Stream interrupted on {model_id} ({e}).")
+                    should_record = True
                     return
                 if _turn_results:
-                    yield " ".join(_turn_results)
+                    tool_text = " ".join(_turn_results)
+                    reply_parts.append(tool_text)
+                    should_record = True
+                    yield tool_text
                     return
                 if _is_model_busy_error(e):
                     _model_cooldowns[model_id] = time.monotonic() + MODEL_COOLDOWN_SECONDS
@@ -516,10 +724,13 @@ def ask_ai_stream(prompt: str):
                     )
                 else:
                     print(f"Model {model_id} unavailable ({e}), trying fallback...")
+            finally:
+                if should_record and reply_parts:
+                    _record_shared_turn(prompt, "".join(reply_parts))
 
     # Layer 3: Local Ollama fallback
     _turn_results.clear()
-    ollama_reply = _ask_ollama(prompt)
+    ollama_reply = _ask_ollama(prompt) if use_tools else _ask_ollama(prompt, use_tools=False)
     if ollama_reply:
         yield ollama_reply
         return

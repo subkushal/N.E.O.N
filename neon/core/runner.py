@@ -4,7 +4,7 @@ import winsound
 import pyaudio
 import speech_recognition as sr
 
-from neon.core.ai_brain import ask_ai_stream
+from neon.core.ai_brain import ask_ai_stream, preload_ai
 from neon.core.push_to_talk import (
     PTT_KEY_LABEL,
     is_ptt_pressed,
@@ -32,7 +32,7 @@ STOP_FOLLOW_UP_PHRASES = {
 }
 
 recognizer = sr.Recognizer()
-recognizer.pause_threshold = 0.9
+recognizer.pause_threshold = 1.2
 recognizer.non_speaking_duration = 0.4
 recognizer.dynamic_energy_threshold = True
 
@@ -133,6 +133,7 @@ def start_neon(stop_event=None, pause_event=None, mode_event=None, on_exit=None,
 
     calibrate_microphone()
     threading.Thread(target=preload_whisper, daemon=True).start()
+    threading.Thread(target=preload_ai, daemon=True).start()
 
     if USE_WAKE_WORD and ENABLE_PUSH_TO_TALK:
         greeting = f"Neon is ready. Say Hey Neon or hold {PTT_KEY_LABEL} when you need me."
