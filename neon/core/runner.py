@@ -143,7 +143,7 @@ def start_neon(stop_event=None, pause_event=None, mode_event=None, on_exit=None,
         greeting = f"Neon is ready. Hold {PTT_KEY_LABEL} when you need me."
     else:
         greeting = "Hello! I am Neon, your personal assistant. How can I help you?"
-
+ 
     speak(greeting, should_interrupt=_make_speech_interrupter(stop_event, pause_event))
     barge_in_ptt = ENABLE_PUSH_TO_TALK and is_ptt_pressed()
 
